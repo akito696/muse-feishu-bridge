@@ -45,6 +45,10 @@ Muse 在你的消息上打表情给你实时进度（尽力而为，失败不阻
 
 发送走异步发件队列：worker 写队列即返，`listen` 发送线程 5 秒一条发出，失败单条指数退避重试、不堵后面的；队列按收件箱消息幂等去重，双 `listen` 进程并存也只发一次。
 
+## 保活与看门狗
+
+三层保活（listen 内部重连 → `run_listen.sh` 自重启 → 外部看门狗兜底）只看“进程在不在”是不够的：进程活着也可能发件队列卡了残留、长连接其实没连上。通用健康检查在 `scripts/healthcheck.py`（标准库、无运行时依赖，cron / systemd / 任何 hook 运行时都能调，退出码即结论：0 健康，1 listen 不在，2 发件队列超期残留，3 日志报错后一直没重连上）。接法、阈值取舍和“cron 还是事件触发”的对照见 [docs/KEEPALIVE.md](docs/KEEPALIVE.md)；各部署自己的 hook 定义、投递目标和具体阈值属于需要灵活调整的部分，请按自己的运行时写，不硬编码进通用代码。
+
 ## 消息收发时序
 
 ![消息收发时序图](docs/images/sequence.png)
@@ -81,7 +85,9 @@ muse-feishu-bridge/
 ├── requirements.txt         # lark-oapi（飞书官方 Python SDK）
 ├── scripts/
 │   ├── install.sh           # 一键建虚拟环境装依赖
-│   └── run_listen.sh        # 启动长连接监听（保活链一环：进程退出后自重启）
+│   ├── run_listen.sh        # 启动长连接监听（保活链一环：进程退出后自重启）
+│   ├── listen-watchdog.sh   # cron 看门狗：每 2 分钟检查，掉了就拉起
+│   └── healthcheck.py       # 通用健康检查：进程 / 发件残留 / 日志卡住，退出码即结论
 ├── hooks/                   # 事件触发器模板：30s 轮询 + listen 存活检测 + 唤醒 worker
 │   ├── feishu-inbox-watch.sh    # 轮询脚本（bash，无密钥）
 │   ├── feishu-inbox-watch.json  # 事件定义模板（delivery 按运行时填写）
@@ -96,7 +102,8 @@ muse-feishu-bridge/
     ├── SETUP.md             # 飞书开放平台建应用手把手
     ├── ARCHITECTURE.md      # 架构设计与选型推导
     ├── MUSE_BRIEF.md        # 粘贴给 Muse 的接入指令
-    └── RECOVERY.md          # 重启/重置恢复 + 飞书授权说明
+    ├── RECOVERY.md          # 重启/重置恢复 + 飞书授权说明
+    └── KEEPALIVE.md         # 保活与看门狗：通用健康检查 + cron/hook 接法对照
 ```
 
 ## 安全说明
