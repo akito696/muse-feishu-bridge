@@ -52,6 +52,7 @@ from lark_oapi.api.im.v1 import (
     CreateMessageRequestBody,
     DeleteMessageReactionRequest,
     Emoji,
+    GetChatRequest,
     GetFileRequest,
     GetImageRequest,
     GetMessageRequest,
@@ -228,11 +229,13 @@ class FeishuBridge:
         self._ws.start()
 
     @staticmethod
-    def _normalize_history(item, chat_id: str) -> dict:
+    def _normalize_history(item, chat_id: str, chat_type: str = "") -> dict:
         """把「获取历史消息」API 的 Message 转成 inbox 格式。
 
         注意：历史 API 的 Message 模型字段名与事件推送不同（msg_type 而非
-        message_type），不要复用 _normalize。
+        message_type），不要复用 _normalize；而且它根本没有 chat_type 字段
+        （SDK 的 Message 模型可证），所以 chat_type 必须由调用方另外查到后
+        传进来——以前这里写死 "p2p"，群聊补拉的消息全被错标成私聊。
         """
         sender = _get(item, "sender", default=None)
         body = _get(item, "body", default=None)
@@ -243,7 +246,7 @@ class FeishuBridge:
         return {
             "message_id": _get(item, "message_id"),
             "chat_id": _get(item, "chat_id", default=chat_id),
-            "chat_type": "p2p",
+            "chat_type": chat_type,
             "msg_type": msg_type,
             "text": extracted["text"],
             "image_key": extracted["image_key"],
@@ -253,11 +256,36 @@ class FeishuBridge:
             "parent_id": _get(item, "parent_id"),
         }
 
+    def get_chat_type(self, chat_id: str) -> str:
+        """查一个会话的类型：p2p / group / topic。
+
+        用 im/v1/chats/{chat_id} 的 chat_mode 字段——历史消息接口不带这个
+        字段，chat_id 前缀也区分不了（私聊和群聊都是 oc_ 开头），只能现查。
+        注意不要用同接口的 chat_type 字段：它是 private/public（内外群），
+        群聊会返回 'private'，不是 p2p/group/topic。
+        查不到或值不在预期内时抛 RuntimeError，由调用方决定兜底。
+        """
+        request = GetChatRequest.builder().chat_id(chat_id).build()
+        resp = self._client.im.v1.chat.get(request)
+        if not resp.success():
+            raise RuntimeError(f"查询会话类型失败: code={resp.code} msg={resp.msg}")
+        chat_type = (resp.data.chat_mode or "") if resp.data else ""
+        if chat_type not in ("p2p", "group", "topic"):
+            raise RuntimeError(f"会话类型未知: chat_mode={chat_type!r}")
+        return chat_type
+
     def list_recent_messages(self, chat_id: str, page_size: int = 50) -> list[dict]:
         """拉取指定会话最近的历史消息（按时间从旧到新），用于断线重连后的补拉。
 
         飞书长连接不补发断线期间的消息，靠这个找回。失败抛 RuntimeError。
+        会话类型先现查（失败则留空、不写死 p2p，宁可未知也不错标），
+        再逐条归一化。
         """
+        try:
+            chat_type = self.get_chat_type(chat_id)
+        except Exception as e:  # noqa: BLE001 -- 类型查不到不能拖死补拉
+            print(f"查询会话 {chat_id} 类型失败，已留空: {e}")
+            chat_type = ""
         request = (
             ListMessageRequest.builder()
             .container_id_type("chat")
@@ -271,7 +299,7 @@ class FeishuBridge:
             raise RuntimeError(f"拉取历史消息失败: code={resp.code} msg={resp.msg}")
         items = (resp.data.items or []) if resp.data else []
         # API 返回新→旧，反转为旧→新，方便按序写入收件箱
-        return [self._normalize_history(it, chat_id) for it in reversed(items)]
+        return [self._normalize_history(it, chat_id, chat_type) for it in reversed(items)]
 
     def get_message(self, message_id: str) -> dict:
         """按 message_id 取单条消息，返回归一化后的消息 dict（与 _normalize 同形）。

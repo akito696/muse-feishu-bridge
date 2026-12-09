@@ -289,8 +289,42 @@ def cmd_listen(args) -> int:
         print(f"{'收件' if ok else '重复跳过'}: {msg.get('open_id')} → {msg.get('text')[:40]}")
         return ok
 
-    print("启动飞书长连接监听（Ctrl+C 退出）…")
+    print("启动飞书长连接监听（Ctrl+C 退出）…", flush=True)
     import time
+
+    # 连接存活监视（2026-12-08）：SDK 1.9.0 在 "no close frame" 断线后，
+    # 内部重连有时不触发、进程卡死不退（日志只有 disconnected、无
+    # trying to reconnect），恢复只能等外部看门狗。这里加一条进程内
+    # 兜底：一旦观察到连接建立过、且连续断开超过阈值，直接退出进程，
+    # 由 run_listen.sh 以全新状态重拉（启动时有补拉，不丢消息）。
+    _live = {"bridge": None, "ever_connected": False, "down_since": None}
+    _DOWN_LIMIT = 150  # 秒：给 SDK 自己的首轮重连（随机抖动 ≤30s + 建连）留足时间
+
+    def _liveness_monitor() -> None:
+        while True:
+            time.sleep(15)
+            try:
+                bridge = _live["bridge"]
+                if bridge is None:
+                    continue
+                ws = getattr(bridge, "_ws", None)
+                conn = getattr(ws, "_conn", None) if ws is not None else None
+                now = time.time()
+                if conn is not None:
+                    _live["ever_connected"] = True
+                    _live["down_since"] = None
+                elif _live["ever_connected"]:
+                    if _live["down_since"] is None:
+                        _live["down_since"] = now
+                    elif now - _live["down_since"] > _DOWN_LIMIT:
+                        print(f"连接已断开超过 {_DOWN_LIMIT} 秒且 SDK 未恢复，"
+                              "退出进程等待 run_listen 重拉", flush=True)
+                        os._exit(1)
+            except Exception:  # noqa: BLE001 -- 监视线程绝不能因异常自杀或误杀
+                continue
+
+    threading.Thread(target=_liveness_monitor, name="ws-liveness",
+                     daemon=True).start()
 
     backoff = 5
     while True:
@@ -304,8 +338,12 @@ def cmd_listen(args) -> int:
             print(f"历史补拉异常，已跳过: {e}")
         start_ts = time.time()
         try:
-            FeishuBridge(cfg.feishu.app_id, cfg.feishu.app_secret, on_message).start_listening()
-            print("监听连接结束（非主动退出），准备重连…")
+            bridge = FeishuBridge(cfg.feishu.app_id, cfg.feishu.app_secret, on_message)
+            _live["bridge"] = bridge
+            _live["ever_connected"] = False
+            _live["down_since"] = None
+            bridge.start_listening()
+            print("监听连接结束（非主动退出），准备重连…", flush=True)
         except KeyboardInterrupt:
             print("收到退出信号，停止监听。")
             return 0

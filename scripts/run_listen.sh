@@ -7,6 +7,7 @@
 set -u
 cd "$(dirname "$0")/.."
 export PYTHONPATH=src
+export PYTHONUNBUFFERED=1  # print 实时落日志，否则进程被杀时缓冲里的日志全丢（2026-12-08 排查教训）
 
 crashes=0
 while true; do
